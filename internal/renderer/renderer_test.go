@@ -1,11 +1,14 @@
 package renderer
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestValuesLoader(t *testing.T) {
@@ -57,53 +60,61 @@ func TestSanitizeErrors(t *testing.T) {
 	}
 }
 
+// The expected values were checked against `helm template` 3.19.
 func TestMergeSetValues(t *testing.T) {
-	values := map[string]interface{}{
-		"existing": "value",
-	}
-
-	setValues := []string{
-		"newStr=strvalue",
-		"newInt=123",
-		"newFloat=1.23",
-		"newBool=true",
-		"nested.key=val",
-	}
-
-	setValues = append(setValues, `l={x,y},one=1,zip=0123,a\.b=c\,d,ports[0].x=1`, "existing2=x", "existing2=null")
-	mergeSetValues(values, setValues)
-
-	for key, want := range map[string]interface{}{
-		"l": []interface{}{"x", "y"}, "one": 1, "zip": "0123", "a.b": "c,d", "ports": []interface{}{1}, "existing2": nil,
+	for set, want := range map[string]string{
+		`s=text`:            `{"l":[{"k":1}],"m":{"q":1},"s":"text"}`,
+		`i=1,b=true,z=0123`: `{"b":true,"i":1,"l":[{"k":1}],"m":{"q":1},"z":"0123"}`,
+		`f=1.5`:             `{"f":"1.5","l":[{"k":1}],"m":{"q":1}}`,
+		`e=`:                `{"e":"","l":[{"k":1}],"m":{"q":1}}`,
+		`m.r=2`:             `{"l":[{"k":1}],"m":{"q":1,"r":2}}`,
+		`m.q=null`:          `{"l":[{"k":1}],"m":{}}`,
+		`a={x,1,true},b=2`:  `{"a":["x",1,true],"b":2,"l":[{"k":1}],"m":{"q":1}}`,
+		`a=x{1,b=2`:         `{"a":"x{1","b":2,"l":[{"k":1}],"m":{"q":1}}`,
+		`l[0].z=9`:          `{"l":[{"z":9}],"m":{"q":1}}`,
+		`l[1].z=9`:          `{"l":[null,{"z":9}],"m":{"q":1}}`,
+		`p[0].a=1,p[0].b=2`: `{"l":[{"k":1}],"m":{"q":1},"p":[{"a":1,"b":2}]}`,
+		`n[0][1]=7`:         `{"l":[{"k":1}],"m":{"q":1},"n":[[null,7]]}`,
+		`m.q[0]=1`:          `{"l":[{"k":1}],"m":{"q":[1]}}`,
+		`a\=b=1`:            `{"a=b":1,"l":[{"k":1}],"m":{"q":1}}`,
+		`a\.b=c\,d`:         `{"a.b":"c,d","l":[{"k":1}],"m":{"q":1}}`,
+		`a=b=c`:             `{"a":"b=c","l":[{"k":1}],"m":{"q":1}}`,
 	} {
-		if !reflect.DeepEqual(values[key], want) {
-			t.Errorf("Expected %s=%v, got %#v", key, want, values[key])
+		values := map[string]interface{}{
+			"l": []interface{}{map[string]interface{}{"k": 1}},
+			"m": map[string]interface{}{"q": 1},
+		}
+		mergeSetValues(values, []string{set})
+		if got, err := json.Marshal(values); err != nil || string(got) != want {
+			t.Errorf("%s: want %s, got %s, %v", set, want, got, err)
 		}
 	}
 
-	if values["existing"] != "value" {
-		t.Errorf("Expected existing=value, got %v", values["existing"])
+	values := map[string]interface{}{}
+	mergeSetValues(values, []string{"p[0].a=1", "p[0].b=2", "x[-1]=1", "x[99999999]=1", "x[a]=1", "novalue"})
+	want := map[string]interface{}{"p": []interface{}{map[string]interface{}{"a": 1, "b": 2}}}
+	if !reflect.DeepEqual(values, want) {
+		t.Errorf("want %v, got %v", want, values)
 	}
-	if values["newStr"] != "strvalue" {
-		t.Errorf("Expected newStr=strvalue, got %v", values["newStr"])
-	}
-	if values["newInt"] != 123 {
-		t.Errorf("Expected newInt=123, got %v", values["newInt"])
-	}
-	if values["newFloat"] != 1.23 {
-		t.Errorf("Expected newFloat=1.23, got %v", values["newFloat"])
-	}
-	if values["newBool"] != true {
-		t.Errorf("Expected newBool=true, got %v", values["newBool"])
-	}
+}
 
-	nested, ok := values["nested"].(map[string]interface{})
-	if !ok {
-		t.Fatalf("Expected nested to be map[string]interface{}, got %T", values["nested"])
-	}
-
-	if nested["key"] != "val" {
-		t.Errorf("Expected nested.key=val, got %v", nested["key"])
+func TestAbsoluteFileRepos(t *testing.T) {
+	for chartYaml, want := range map[string]string{
+		"dependencies: [{name: sub, repository: file://../sub, version: 1.0.0}]": "file:///repo/sub",
+		"dependencies:\n  - repository: \"file://../my sub\" # note":             "file:///repo/my sub",
+		"dependencies: [{repository: file:///abs/sub}]":                          "file:///abs/sub",
+		"dependencies: [{repository: https://example.com}]":                      "https://example.com",
+	} {
+		data, err := absoluteFileRepos([]byte(chartYaml), "/repo/app")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var chart struct {
+			Dependencies []struct{ Repository string }
+		}
+		if err := yaml.Unmarshal(data, &chart); err != nil || chart.Dependencies[0].Repository != want {
+			t.Errorf("%s: want %s, got %s, %v", chartYaml, want, data, err)
+		}
 	}
 }
 

@@ -327,83 +327,125 @@ func getChartName(chartPath string) (string, error) {
 	return name, nil
 }
 
-// mergeSetValues applies --set arguments to the values map. Like Helm it
-// accepts several comma-separated pairs per argument and `{a,b}` lists.
+// maxListIndex is the highest list index Helm accepts in --set.
+const maxListIndex = 65536
+
+// mergeSetValues applies --set arguments to the values map like Helm: all
+// arguments build one map, which then overrides the values. Lists are replaced
+// as a whole and null removes a key. Helm itself reports invalid arguments.
 func mergeSetValues(values map[string]interface{}, setValues []string) {
+	overrides := map[string]interface{}{}
 	for _, arg := range setValues {
 		for _, pair := range splitUnescaped(arg, ',') {
-			keyPath, value, ok := strings.Cut(pair, "=")
-			if !ok {
+			keyPath := splitUnescaped(pair, '=')[0]
+			if keyPath == pair {
 				continue
 			}
-
-			keys := splitUnescaped(keyPath, '.')
-			currentMap := values
-			for i, key := range keys {
-				// shortcut: `list[0].key=x` only marks the list as set, upgrade when list items are checked.
-				name, _, isIndex := strings.Cut(key, "[")
-				name = strings.ReplaceAll(name, `\`, "")
-				if isIndex {
-					if _, exists := currentMap[name]; !exists {
-						currentMap[name] = []interface{}{parseSetValue(value)}
-					}
-					break
-				}
-				if i == len(keys)-1 {
-					if value == "null" {
-						delete(currentMap, name)
-					} else {
-						currentMap[name] = parseSetValue(value)
-					}
-					break
-				}
-				next, ok := currentMap[name].(map[string]interface{})
-				if !ok {
-					next = make(map[string]interface{})
-					currentMap[name] = next
-				}
-				currentMap = next
+			if path, ok := parseSetPath(keyPath); ok {
+				setPath(overrides, path, parseSetValue(pair[len(keyPath)+1:]))
 			}
+		}
+	}
+	mergeMaps(values, overrides)
+	removeNulls(values, overrides)
+}
+
+// parseSetPath splits `a.b[0]` into map keys (string) and list indexes (int).
+func parseSetPath(keyPath string) ([]interface{}, bool) {
+	var path []interface{}
+	for _, key := range splitUnescaped(keyPath, '.') {
+		parts := splitUnescaped(key, '[')
+		path = append(path, unescape(parts[0]))
+		for _, part := range parts[1:] {
+			index, err := strconv.Atoi(strings.TrimSuffix(part, "]"))
+			if err != nil || index < 0 || index > maxListIndex {
+				return nil, false
+			}
+			path = append(path, index)
+		}
+	}
+	return path, true
+}
+
+// setPath sets value at path inside current and returns the updated current.
+func setPath(current interface{}, path []interface{}, value interface{}) interface{} {
+	if len(path) == 0 {
+		return value
+	}
+	if index, ok := path[0].(int); ok {
+		list, _ := current.([]interface{})
+		for len(list) <= index {
+			list = append(list, nil)
+		}
+		list[index] = setPath(list[index], path[1:], value)
+		return list
+	}
+	m, ok := current.(map[string]interface{})
+	if !ok {
+		m = map[string]interface{}{}
+	}
+	key := path[0].(string)
+	m[key] = setPath(m[key], path[1:], value)
+	return m
+}
+
+// removeNulls deletes the keys from values that overrides sets to null.
+func removeNulls(values, overrides map[string]interface{}) {
+	for key, override := range overrides {
+		if override == nil {
+			delete(values, key)
+		} else if nested, ok := override.(map[string]interface{}); ok {
+			removeNulls(values[key].(map[string]interface{}), nested)
 		}
 	}
 }
 
 func parseSetValue(s string) interface{} {
 	if strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") {
-		list := []interface{}{}
-		if inner := s[1 : len(s)-1]; inner != "" {
-			for _, item := range splitUnescaped(inner, ',') {
-				list = append(list, parseSetValue(item))
-			}
+		var list []interface{}
+		for _, item := range splitUnescaped(s[1:len(s)-1], ',') {
+			list = append(list, parseSetValue(item))
 		}
 		return list
+	}
+	if s == "null" {
+		return nil
 	}
 	if s == "true" || s == "false" {
 		return s == "true"
 	}
-	// Helm keeps numbers with a leading zero as text, for example zip codes.
+	// Helm keeps decimals and numbers with a leading zero as text.
 	if i, err := strconv.Atoi(s); err == nil && (s == "0" || s[0] != '0') {
 		return i
 	}
-	if f, err := strconv.ParseFloat(s, 64); err == nil && strings.Contains(s, ".") {
-		return f
-	}
-	return strings.ReplaceAll(s, `\`, "")
+	return unescape(s)
 }
 
-// splitUnescaped splits s at sep, except inside braces or after a backslash.
+// unescape removes the backslashes that escape characters.
+func unescape(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// splitUnescaped splits s at sep, except in a `={a,b}` list or after a backslash.
 func splitUnescaped(s string, sep byte) []string {
 	var parts []string
-	start, depth := 0, 0
+	start, inList := 0, false
 	for i := 0; i < len(s); i++ {
 		switch {
 		case s[i] == '\\':
 			i++
-		case s[i] == '{':
-			depth++
+		case s[i] == '{' && i > 0 && s[i-1] == '=':
+			inList = true
 		case s[i] == '}':
-			depth--
-		case s[i] == sep && depth == 0:
+			inList = false
+		case s[i] == sep && !inList:
 			parts = append(parts, s[start:i])
 			start = i + 1
 		}

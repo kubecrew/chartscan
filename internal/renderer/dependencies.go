@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -46,8 +45,51 @@ func subchartNames(chartPath string, deps []dependency) map[string]bool {
 	return names
 }
 
-// relativeFileRepo matches the path in `file://../other-chart`.
-var relativeFileRepo = regexp.MustCompile(`file://([^/"'\s][^"'\s]*)`)
+// absoluteFileRepos makes `repository: file://../other-chart` entries absolute,
+// so they still work in a copy of the chart.
+func absoluteFileRepos(chartYaml []byte, absChart string) ([]byte, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(chartYaml, &doc); err != nil {
+		return nil, err
+	}
+	if len(doc.Content) == 0 {
+		return chartYaml, nil
+	}
+	deps := mapValue(doc.Content[0], "dependencies")
+	if deps == nil {
+		return chartYaml, nil
+	}
+	for _, dep := range deps.Content {
+		repo := mapValue(dep, "repository")
+		if repo == nil {
+			continue
+		}
+		if path, ok := strings.CutPrefix(repo.Value, "file://"); ok && !filepath.IsAbs(path) {
+			repo.Value = "file://" + filepath.Join(absChart, path)
+		}
+	}
+	return yaml.Marshal(&doc)
+}
+
+// mapValue returns the value of key in a YAML mapping, or nil.
+func mapValue(node *yaml.Node, key string) *yaml.Node {
+	if node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	if node.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == key {
+			value := node.Content[i+1]
+			if value.Kind == yaml.AliasNode {
+				value = value.Alias
+			}
+			return value
+		}
+	}
+	return nil
+}
 
 // prepareChart returns a directory in which Helm can process the chart. Charts
 // with dependencies are copied to a temporary directory first, because
@@ -77,9 +119,9 @@ func prepareChart(chartPath string, deps []dependency) (dir string, cleanup func
 	if err != nil {
 		return "", cleanup, err
 	}
-	data = relativeFileRepo.ReplaceAllFunc(data, func(match []byte) []byte {
-		return []byte("file://" + filepath.Join(absChart, strings.TrimPrefix(string(match), "file://")))
-	})
+	if data, err = absoluteFileRepos(data, absChart); err != nil {
+		return "", cleanup, fmt.Errorf("error parsing Chart.yaml: %v", err)
+	}
 	if err := os.WriteFile(chartYaml, data, 0600); err != nil {
 		return "", cleanup, err
 	}
