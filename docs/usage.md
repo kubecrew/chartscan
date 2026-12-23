@@ -12,7 +12,7 @@ This page documents every ChartScan command, every flag, and a recipe for each c
 
 ## Global flags
 
-These flags work on the root command and on every subcommand.
+`-c` and `-h` work on every command, `-l` only without a subcommand.
 
 | Flag                       | Description                                                                                  |
 |----------------------------|----------------------------------------------------------------------------------------------|
@@ -32,25 +32,36 @@ Discover Helm charts under one or more paths, render each one, and report the re
 chartscan scan [chart-path]... [flags]
 ```
 
-At least one chart path is required. Each path may be a single chart directory or a parent directory that contains many charts — ChartScan recurses and treats every directory that contains a `Chart.yaml` as a chart.
+Without a path, `scan` uses `chartPath` from the config file. Each path may be a single chart directory or a parent directory that contains many charts — ChartScan recurses and treats every directory that contains a `Chart.yaml` as a chart.
 
 **Flags**
 
 | Flag                          | Default  | Description                                                                                       |
 |-------------------------------|----------|---------------------------------------------------------------------------------------------------|
 | `-f, --values <file>`         | —        | Values file to use. Repeat the flag to merge multiple files (later files win).                    |
-| `-o, --output-format <fmt>`   | `pretty` | One of `pretty`, `json`, `yaml`, `junit`.                                                         |
+| `-o, --output-format <fmt>`   | `pretty` | One of `pretty`, `json`, `yaml`, `junit`. Defaults to `format` from the config file, if set.                                                         |
 | `-c, --config <path>`         | —        | Configuration file. CLI flags override values from the file.                                      |
 | `-e, --environment <name>`    | —        | Use the `valuesFiles` defined under `environments.<name>` in the config file.                     |
 | `--set key=val[,key=val…]`    | —        | Inline value override, identical in semantics to `helm template --set`. Repeatable.               |
-| `--fail-on-error`             | `false`  | Exit with status `1` if any chart fails to render. Without this flag, errors are reported but ChartScan exits `0`. |
+| `--fail-on-error`             | `false`  | Exit with status `1` if any chart is invalid or no chart is found. Without this flag, errors are reported but ChartScan exits `0`. |
 
 **Exit codes**
 
 | Code | Meaning                                                                                |
 |------|----------------------------------------------------------------------------------------|
 | `0`  | All charts processed successfully, or errors were reported without `--fail-on-error`.  |
-| `1`  | A fatal error occurred (bad flags, missing files), or `--fail-on-error` was set and at least one chart was invalid. |
+| `1`  | A fatal error occurred (bad flags, missing files), or `--fail-on-error` was set and a chart was invalid or no chart was found. |
+
+---
+
+**Undefined values**
+
+ChartScan reports `.Values` references that have no value, in every file under `templates/` and in the named templates they include. It does not report:
+
+- values with a fallback, such as `{{ .Values.x | default "y" }}`;
+- code in `if`, `with` or `range` blocks that is not rendered with the given values;
+- code in blocks whose condition ChartScan cannot evaluate. It understands plain values, `not`, `and`, `or`, `eq`, `ne`, `default` and `empty`, but not variables, `.Capabilities` or other functions;
+- values that belong to a subchart.
 
 ---
 
@@ -71,7 +82,7 @@ At least one chart path is required. Multiple paths are allowed and are rendered
 | Flag                          | Default | Description                                                                              |
 |-------------------------------|---------|------------------------------------------------------------------------------------------|
 | `-f, --values <file>`         | —       | Values file to use. Repeat the flag to merge multiple files.                             |
-| `-o, --output <file>`         | stdout  | Write the rendered manifests to this file instead of stdout.                             |
+| `-o, --output <file>`         | stdout  | Write the rendered manifests to this file instead of stdout. Replaces an existing file.                             |
 | `-c, --config <path>`         | —       | Configuration file. CLI flags override values from the file.                             |
 | `-e, --environment <name>`    | —       | Use the `valuesFiles` defined under `environments.<name>` in the config file.            |
 | `--set key=val[,key=val…]`    | —       | Inline value override, identical in semantics to `helm template --set`. Repeatable.      |
