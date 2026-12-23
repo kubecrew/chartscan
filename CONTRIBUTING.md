@@ -5,7 +5,7 @@ Thanks for taking the time to contribute. This document walks you through everyt
 ## Prerequisites
 
 - **Go 1.26** or newer (declared in [`go.mod`](go.mod)).
-- **Helm** on your `PATH`. ChartScan shells out to `helm lint`, `helm template`, and `helm dependency update` and the test suite assumes Helm is available.
+- **Helm** on your `PATH`. ChartScan shells out to `helm lint`, `helm template`, and `helm dependency update` but the unit tests use a fake `helm` script and do not need it.
 - **Git**, for cloning and for ChartScan's auto-discovery feature.
 
 ## Repository layout
@@ -17,7 +17,6 @@ chartscan/
 │   ├── finder/           # Recursive discovery of Helm charts via Chart.yaml.
 │   ├── models/           # Result, Config, TestSuite data structures.
 │   └── renderer/         # Linting, templating, value-reference checking.
-├── pkg/utils/            # Shared utilities (logger).
 ├── mock/                 # Sample charts (valid + invalid) used by tests and smoke runs.
 ├── demo/                 # Demo chart and the README gif.
 ├── docs/                 # User documentation (usage, configuration).

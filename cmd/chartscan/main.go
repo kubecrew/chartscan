@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,54 +28,44 @@ import (
 var version = "dev"
 
 func main() {
-	var configFile string
-	var listEnvironments bool
-
-	rootCmd := &cobra.Command{
-		Use:   "chartscan",
-		Short: "ChartScan is a tool to scan Helm charts",
-		PreRun: func(cmd *cobra.Command, args []string) {
-			if configFile == "" {
-				var err error
-				configFile, err = loadConfigFileFromGitRepo()
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "Error checking Git repo: %v\n", err)
-					os.Exit(1)
-				}
-			}
-		},
-		Run: func(cmd *cobra.Command, args []string) {
-			if listEnvironments {
-				if err := listConfiguredEnvironments(configFile); err != nil {
-					fmt.Fprintf(os.Stderr, "Error listing environments: %v\n", err)
-					os.Exit(1)
-				}
-				os.Exit(0)
-			}
-			if len(args) == 0 {
-				cmd.Help() //nolint:errcheck
-				os.Exit(0)
-			}
-		},
-	}
-
-	rootCmd.PersistentFlags().StringVarP(&configFile, "config", "c", "", "Path to configuration file")
-	rootCmd.PersistentFlags().BoolVarP(&listEnvironments, "list-environments", "l", false, "List all configured environments if a chartscan.yaml is found or explicitly passed")
-
-	rootCmd.AddCommand(buildScanCmd())
-	rootCmd.AddCommand(buildTemplateCmd())
-	rootCmd.AddCommand(buildVersionCmd())
-
-	if err := rootCmd.Execute(); err != nil {
+	if err := buildRootCmd().Execute(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
 }
 
+func buildRootCmd() *cobra.Command {
+	var configFile string
+	var listEnvironments bool
+
+	rootCmd := &cobra.Command{
+		Use:           "chartscan",
+		Short:         "ChartScan is a tool to scan Helm charts",
+		SilenceErrors: true, // main prints them
+		PersistentPreRun: func(cmd *cobra.Command, args []string) {
+			// Arguments are valid from here on, so later errors need no usage text.
+			cmd.SilenceUsage = true
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if listEnvironments {
+				return listConfiguredEnvironments(configFile)
+			}
+			return cmd.Help()
+		},
+	}
+
+	rootCmd.PersistentFlags().StringVarP(&configFile, "config", "c", "", "Path to configuration file")
+	rootCmd.Flags().BoolVarP(&listEnvironments, "list-environments", "l", false, "List all configured environments if a chartscan.yaml is found or explicitly passed")
+
+	rootCmd.AddCommand(buildScanCmd(&configFile))
+	rootCmd.AddCommand(buildTemplateCmd(&configFile))
+	rootCmd.AddCommand(buildVersionCmd())
+	return rootCmd
+}
+
 // buildScanCmd constructs and returns the `scan` subcommand.
-func buildScanCmd() *cobra.Command {
+func buildScanCmd(configFile *string) *cobra.Command {
 	var (
-		configFile  string
 		valuesFiles []string
 		format      string
 		environment string
@@ -80,23 +74,18 @@ func buildScanCmd() *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "scan [chart-path]",
+		Use:   "scan [chart-path]...",
 		Short: "Scan Helm charts for potential issues",
-		Args:  cobra.MinimumNArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
-			if configFile == "" {
-				var err error
-				configFile, err = loadConfigFileFromGitRepo()
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "Error checking Git repo: %v\n", err)
-					os.Exit(1)
-				}
-			}
-
-			config, err := loadConfig(configFile, valuesFiles, format, args, environment)
+		RunE: func(cmd *cobra.Command, args []string) error {
+			config, err := loadConfig(*configFile, valuesFiles, format, environment)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
-				os.Exit(1)
+				return fmt.Errorf("loading config: %w", err)
+			}
+			if len(args) == 0 {
+				if config.ChartPath == "" {
+					return fmt.Errorf("no chart path given, pass one or set chartPath in chartscan.yaml")
+				}
+				args = []string{config.ChartPath}
 			}
 
 			startTime := time.Now()
@@ -104,8 +93,7 @@ func buildScanCmd() *cobra.Command {
 			for _, chartPath := range args {
 				dirs, err := finder.FindHelmChartDirs(chartPath)
 				if err != nil {
-					fmt.Fprintf(os.Stderr, "Error finding Helm charts in %s: %v\n", chartPath, err)
-					os.Exit(1)
+					return fmt.Errorf("finding Helm charts in %s: %w", chartPath, err)
 				}
 				chartDirs = append(chartDirs, dirs...)
 			}
@@ -124,38 +112,41 @@ func buildScanCmd() *cobra.Command {
 			case "junit":
 				err = printJUnitTestReport(results)
 			default:
-				fmt.Fprintf(os.Stderr, "Unknown output format: %s\n", config.Format)
-				os.Exit(1)
+				return fmt.Errorf("unknown output format: %s", config.Format)
 			}
-
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error processing results: %v\n", err)
-				os.Exit(1)
+				return fmt.Errorf("processing results: %w", err)
 			}
 			if output != nil {
 				fmt.Println(string(output))
 			}
 
-			if failOnError && invalidCharts > 0 {
-				os.Exit(1)
+			if len(results) == 0 {
+				message := "no Helm charts found in " + strings.Join(args, ", ")
+				if failOnError {
+					return errors.New(message)
+				}
+				fmt.Fprintf(os.Stderr, "Warning: %s\n", message)
 			}
+			if failOnError && invalidCharts > 0 {
+				return fmt.Errorf("%d of %d charts are invalid", invalidCharts, len(results))
+			}
+			return nil
 		},
 	}
 
-	cmd.Flags().StringVarP(&configFile, "config", "c", "", "Path to configuration file")
 	cmd.Flags().StringSliceVarP(&valuesFiles, "values", "f", []string{}, "Specify values files for rendering (optional)")
-	cmd.Flags().StringVarP(&format, "output-format", "o", "pretty", "Output format (pretty, json, yaml, junit)")
+	cmd.Flags().StringVarP(&format, "output-format", "o", "", "Output format: pretty, json, yaml, junit (default: format from the config file, else pretty)")
 	cmd.Flags().StringVarP(&environment, "environment", "e", "", "(Optional) Specify the environment to use (e.g., test, staging, production).")
-	cmd.Flags().BoolVar(&failOnError, "fail-on-error", false, "Exit with error code 1 if there are invalid charts")
-	cmd.Flags().StringSliceVar(&setValues, "set", []string{}, "Set values on the command line (key1=val1,key2=val2)")
+	cmd.Flags().BoolVar(&failOnError, "fail-on-error", false, "Exit with error code 1 if there are invalid charts or no charts at all")
+	cmd.Flags().StringArrayVar(&setValues, "set", []string{}, "Set values on the command line (key1=val1,key2=val2)")
 
 	return cmd
 }
 
 // buildTemplateCmd constructs and returns the `template` subcommand.
-func buildTemplateCmd() *cobra.Command {
+func buildTemplateCmd(configFile *string) *cobra.Command {
 	var (
-		configFile  string
 		valuesFiles []string
 		outputFile  string
 		environment string
@@ -166,42 +157,43 @@ func buildTemplateCmd() *cobra.Command {
 		Use:   "template [chart-path]...",
 		Short: "Render Helm charts using helm template",
 		Args:  cobra.MinimumNArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
-			if configFile == "" {
-				var err error
-				configFile, err = loadConfigFileFromGitRepo()
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "Error checking Git repo: %v\n", err)
-					os.Exit(1)
-				}
-			}
-
-			config, err := loadConfig(configFile, valuesFiles, "", args, environment)
+		RunE: func(cmd *cobra.Command, args []string) error {
+			config, err := loadConfig(*configFile, valuesFiles, "", environment)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
-				os.Exit(1)
+				return fmt.Errorf("loading config: %w", err)
 			}
 
 			s := spinner.New(spinner.CharSets[4], 100*time.Millisecond)
 			s.Start()
 			defer s.Stop()
 
+			// Write only after every chart rendered, so a failure keeps the old file.
+			var output bytes.Buffer
 			for _, chartPath := range args {
+				s.Lock()
 				s.Suffix = fmt.Sprintf(" Templating: %s", chartPath)
-				if err := renderer.TemplateHelmChart(chartPath, config.ValuesFiles, setValues, outputFile); err != nil {
-					fmt.Fprintf(os.Stderr, "Error rendering chart %s: %v\n", chartPath, err)
-					s.Stop()
-					os.Exit(1)
+				s.Unlock()
+				rendered, err := renderer.TemplateHelmChart(chartPath, config.ValuesFiles, setValues)
+				if err != nil {
+					return fmt.Errorf("rendering chart %s: %w", chartPath, err)
 				}
+				output.Write(rendered)
+				output.WriteByte('\n')
 			}
+			s.Stop()
+
+			if outputFile != "" {
+				return os.WriteFile(outputFile, output.Bytes(), 0644)
+			}
+			_, err = output.WriteTo(os.Stdout)
+			return err
 		},
 	}
 
 	cmd.Flags().StringSliceVarP(&valuesFiles, "values", "f", nil, "Specify values files for rendering")
 	cmd.Flags().StringVarP(&outputFile, "output", "o", "", "Output file to write the rendered chart (optional)")
-	cmd.Flags().StringVarP(&configFile, "config", "c", "", "Path to configuration file")
 	cmd.Flags().StringVarP(&environment, "environment", "e", "", "(Optional) Specify the environment to use.")
-	cmd.Flags().StringSliceVar(&setValues, "set", []string{}, "Set values on the command line (key1=val1,key2=val2)")
+	cmd.Flags().StringArrayVar(&setValues, "set", []string{}, "Set values on the command line (key1=val1,key2=val2)")
 
 	return cmd
 }
@@ -217,59 +209,37 @@ func buildVersionCmd() *cobra.Command {
 	}
 }
 
-// checkIfInGitRepo returns true if the current directory is inside a Git
-// repository, along with the repository root path.
-func checkIfInGitRepo() (bool, string, error) {
-	cmd := exec.Command("git", "rev-parse", "--is-inside-work-tree")
-	output, err := cmd.Output()
+// findConfigFile returns the path to chartscan.yaml in the root of the current
+// Git repository, or an empty string if there is none. It looks for .git itself
+// because the git command is often missing or refuses to run in CI containers.
+func findConfigFile() string {
+	dir, err := os.Getwd()
 	if err != nil {
-		return false, "", err
+		return ""
 	}
-
-	if strings.TrimSpace(string(output)) != "true" {
-		return false, "", nil
-	}
-
-	cmd = exec.Command("git", "rev-parse", "--show-toplevel")
-	rootDirOutput, err := cmd.Output()
-	if err != nil {
-		return false, "", err
-	}
-
-	return true, strings.TrimSpace(string(rootDirOutput)), nil
-}
-
-// findConfigFileInGitRepo returns the path to chartscan.yaml in the repo root,
-// or an empty string if the file does not exist.
-func findConfigFileInGitRepo(rootDir string) string {
-	configFilePath := filepath.Join(rootDir, "chartscan.yaml")
-	if _, err := os.Stat(configFilePath); err == nil {
-		return configFilePath
-	}
-	return ""
-}
-
-// loadConfigFileFromGitRepo checks whether we are inside a Git repository and
-// returns the path to chartscan.yaml in the repo root, if present.
-func loadConfigFileFromGitRepo() (string, error) {
-	isInRepo, rootDir, err := checkIfInGitRepo()
-	if err != nil {
-		return "", err
-	}
-
-	if isInRepo {
-		if configFile := findConfigFileInGitRepo(rootDir); configFile != "" {
-			fmt.Printf("Using config file from project root: %s\n", configFile)
-			return configFile, nil
+	for {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			configFile := filepath.Join(dir, "chartscan.yaml")
+			if _, err := os.Stat(configFile); err != nil {
+				return ""
+			}
+			fmt.Fprintf(os.Stderr, "Using config file from project root: %s\n", configFile)
+			return configFile
 		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
 	}
-
-	return "", nil
 }
 
 // listConfiguredEnvironments prints all environments defined in the config file
 // as a formatted table.
 func listConfiguredEnvironments(configFile string) error {
+	if configFile == "" {
+		configFile = findConfigFile()
+	}
 	config, err := loadConfigFromFile(configFile)
 	if err != nil {
 		return err
@@ -285,7 +255,8 @@ func listConfiguredEnvironments(configFile string) error {
 		tablewriter.WithRowAlignment(tw.AlignLeft),
 	)
 
-	for env, envConfig := range config.Environments {
+	for _, env := range slices.Sorted(maps.Keys(config.Environments)) {
+		envConfig := config.Environments[env]
 		valuesFiles := ""
 		if len(envConfig.ValuesFiles) > 0 {
 			valuesFiles = "• " + strings.Join(envConfig.ValuesFiles, "\n• ")
@@ -297,19 +268,10 @@ func listConfiguredEnvironments(configFile string) error {
 	return nil
 }
 
-// loadConfigFromFile reads and unmarshals the YAML configuration file.
-// If configFile is empty, it attempts to discover it from the Git repo root.
+// loadConfigFromFile reads the YAML configuration file. An empty path gives an
+// empty configuration.
 func loadConfigFromFile(configFile string) (*models.Config, error) {
 	config := &models.Config{}
-
-	if configFile == "" {
-		var err error
-		configFile, err = loadConfigFileFromGitRepo()
-		if err != nil {
-			return config, err
-		}
-	}
-
 	if configFile == "" {
 		return config, nil
 	}
@@ -321,7 +283,6 @@ func loadConfigFromFile(configFile string) (*models.Config, error) {
 	if err := yaml.Unmarshal(data, config); err != nil {
 		return nil, err
 	}
-
 	return config, nil
 }
 
@@ -370,24 +331,15 @@ func printJUnitTestReport(results []models.Result) error {
 	return nil
 }
 
-// loadConfig builds a Config from the config file and CLI overrides.
-func loadConfig(configFile string, valuesFiles []string, format string, args []string, environment string) (*models.Config, error) {
-	config := &models.Config{}
-
-	if configFile != "" {
-		configDir := filepath.Dir(configFile)
-		data, err := os.ReadFile(configFile)
-		if err != nil {
-			return nil, err
-		}
-		if err := yaml.Unmarshal(data, config); err != nil {
-			return nil, err
-		}
-
-		config.ChartPath, err = resolveRelativePath(configDir, config.ChartPath)
-		if err != nil {
-			return nil, fmt.Errorf("error resolving chartPath: %v", err)
-		}
+// loadConfig builds a Config from the config file and CLI overrides. Paths in
+// the config file are relative to that file, CLI paths to the working directory.
+func loadConfig(configFile string, valuesFiles []string, format string, environment string) (*models.Config, error) {
+	if configFile == "" {
+		configFile = findConfigFile()
+	}
+	config, err := loadConfigFromFile(configFile)
+	if err != nil {
+		return nil, err
 	}
 
 	if environment != "" {
@@ -395,11 +347,15 @@ func loadConfig(configFile string, valuesFiles []string, format string, args []s
 		if !exists {
 			return nil, fmt.Errorf("environment %s not found in chartscan.yaml", environment)
 		}
-		if len(envConfig.ValuesFiles) > 0 {
-			config.ValuesFiles = envConfig.ValuesFiles
-		} else {
-			config.ValuesFiles = nil
-		}
+		config.ValuesFiles = envConfig.ValuesFiles
+	}
+
+	configDir := filepath.Dir(configFile)
+	if config.ChartPath != "" {
+		config.ChartPath = resolvePath(configDir, config.ChartPath)
+	}
+	for i, vf := range config.ValuesFiles {
+		config.ValuesFiles[i] = resolvePath(configDir, vf)
 	}
 
 	if len(valuesFiles) > 0 {
@@ -408,66 +364,55 @@ func loadConfig(configFile string, valuesFiles []string, format string, args []s
 	if format != "" {
 		config.Format = format
 	}
-
-	if configFile != "" {
-		configDir := filepath.Dir(configFile)
-		for i, vf := range config.ValuesFiles {
-			resolved, err := resolveRelativePath(configDir, vf)
-			if err != nil {
-				return config, fmt.Errorf("error resolving valuesFile %s: %v", vf, err)
-			}
-			config.ValuesFiles[i] = resolved
-		}
+	if config.Format == "" {
+		config.Format = "pretty"
 	}
-
 	return config, nil
 }
 
-// resolveRelativePath joins relativePath with baseDir and returns the absolute path.
-func resolveRelativePath(baseDir, relativePath string) (string, error) {
-	return filepath.Abs(filepath.Join(baseDir, relativePath))
+func resolvePath(baseDir, path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	return filepath.Join(baseDir, path)
 }
 
-// processCharts scans chart directories concurrently and returns results with
-// the total count of invalid charts.
+// processCharts scans chart directories concurrently and returns the results in
+// the same order, with the total count of invalid charts.
 func processCharts(chartDirs []string, config models.Config, setValues []string) ([]models.Result, int) {
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-
-	results := make([]models.Result, 0, len(chartDirs))
-	invalidCharts := 0
-
 	s := spinner.New(spinner.CharSets[4], 100*time.Millisecond)
 	s.Start()
 	defer s.Stop()
 
-	wg.Add(len(chartDirs))
-	for _, chartDir := range chartDirs {
-		go func(chartDir string) {
-			defer wg.Done()
+	results := make([]models.Result, len(chartDirs))
+	slots := make(chan struct{}, runtime.NumCPU()) // each scan runs a helm process
+	var wg sync.WaitGroup
+	for i, chartDir := range chartDirs {
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
 
-			// Fix: use chartDir (individual path) not chartDirs (entire slice)
+			s.Lock()
 			s.Suffix = fmt.Sprintf(" Scanning: %s", chartDir)
+			s.Unlock()
 
 			success, errors, values, undefinedValues := renderer.ScanHelmChart(chartDir, config.ValuesFiles, setValues)
-
-			mu.Lock()
-			defer mu.Unlock()
-
-			if !success && len(errors) > 0 {
-				invalidCharts++
-			}
-
-			results = append(results, models.Result{
+			results[i] = models.Result{
 				ChartPath:       chartDir,
 				Success:         success,
 				Errors:          errors,
 				Values:          values,
 				UndefinedValues: undefinedValues,
-			})
-		}(chartDir)
+			}
+		})
 	}
-
 	wg.Wait()
+
+	invalidCharts := 0
+	for _, result := range results {
+		if !result.Success {
+			invalidCharts++
+		}
+	}
 	return results, invalidCharts
 }

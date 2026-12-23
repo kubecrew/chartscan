@@ -3,7 +3,6 @@ package renderer
 import (
 	"bytes"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +12,6 @@ import (
 	"time"
 
 	"github.com/fatih/color"
-	"github.com/mattn/go-runewidth"
 	"github.com/olekukonko/tablewriter"
 	"github.com/olekukonko/tablewriter/tw"
 	"gopkg.in/yaml.v3"
@@ -21,46 +19,7 @@ import (
 	"github.com/Jaydee94/chartscan/internal/models"
 )
 
-var (
-	nl = "\n"
-	sp = " "
-)
-
-const defaultPenalty = 1e5
-
-// TemplateParser parses a template file and extracts value references.
-// It returns an array of value references and an error.
-func TemplateParser(templateFile string) ([]models.ValueReference, error) {
-	templateBytes, err := os.ReadFile(templateFile)
-	if err != nil {
-		return nil, err
-	}
-
-	templateString := string(templateBytes)
-	var valueReferences []models.ValueReference
-
-	// Regex to capture dot notation values like .Values.service.port
-	re := regexp.MustCompile(`{{\s*\.Values\.([a-zA-Z0-9_.\[\]-]+)\s*}}`)
-	lines := strings.Split(templateString, "\n")
-
-	for i, line := range lines {
-		matches := re.FindAllStringSubmatchIndex(line, -1)
-		for _, match := range matches {
-			reference := line[match[2]:match[3]]
-			if reference == "" {
-				return nil, fmt.Errorf("empty value reference: %s", line[match[0]:match[1]])
-			}
-			valueReferences = append(valueReferences, models.ValueReference{
-				Name:     reference,
-				File:     templateFile,
-				Line:     i + 1,
-				FullText: line[match[0]:match[1]],
-			})
-		}
-	}
-
-	return valueReferences, nil
-}
+const maxColumnWidth = 120
 
 // ValuesLoader loads values from a YAML file and returns them as a map.
 func ValuesLoader(valuesFile string) (map[string]interface{}, error) {
@@ -74,49 +33,32 @@ func ValuesLoader(valuesFile string) (map[string]interface{}, error) {
 		return nil, err
 	}
 
+	for key, value := range values {
+		values[key] = stringKeys(value)
+	}
 	return values, nil
 }
 
-// CheckValueReferences checks a slice of ValueReferences against a values map
-// and returns a list of undefined value error strings.
-func CheckValueReferences(valueReferences []models.ValueReference, values map[string]interface{}) []string {
-	undefinedValues := make([]string, 0, len(valueReferences))
-
-	for _, ref := range valueReferences {
-		keys := strings.Split(ref.Name, ".")
-		if !checkNestedValueExists(keys, values) {
-			undefinedValues = append(undefinedValues,
-				fmt.Sprintf("Undefined value: '%s' referenced in %s at line %d", ref.Name, ref.File, ref.Line),
-			)
+// stringKeys converts maps with non-string keys, such as `80: http`, to
+// string keys like Helm does. encoding/json rejects them otherwise.
+func stringKeys(value interface{}) interface{} {
+	switch v := value.(type) {
+	case map[interface{}]interface{}:
+		m := make(map[string]interface{}, len(v))
+		for key, item := range v {
+			m[fmt.Sprint(key)] = stringKeys(item)
+		}
+		return m
+	case map[string]interface{}:
+		for key, item := range v {
+			v[key] = stringKeys(item)
+		}
+	case []interface{}:
+		for i, item := range v {
+			v[i] = stringKeys(item)
 		}
 	}
-
-	return undefinedValues
-}
-
-// checkNestedValueExists recursively checks whether the nested key path
-// described by keys exists within currentMap.
-func checkNestedValueExists(keys []string, currentMap interface{}) bool {
-	if len(keys) == 0 || currentMap == nil {
-		return false
-	}
-
-	m, ok := currentMap.(map[string]interface{})
-	if !ok {
-		return false
-	}
-
-	if len(keys) == 1 {
-		_, exists := m[keys[0]]
-		return exists
-	}
-
-	next, exists := m[keys[0]].(map[string]interface{})
-	if !exists {
-		return false
-	}
-
-	return checkNestedValueExists(keys[1:], next)
+	return value
 }
 
 // mergeMaps merges source into target, combining nested maps recursively.
@@ -140,51 +82,40 @@ func ScanHelmChart(chartPath string, valuesFiles []string, setValues []string) (
 		return false, []string{"Chart path is empty"}, nil, nil
 	}
 
-	success, errors := handleDependencies(chartPath)
-	if !success {
-		return false, errors, nil, nil
+	if missingErrors := checkValuesFilesExistence(valuesFiles); len(missingErrors) > 0 {
+		return false, missingErrors, nil, nil
 	}
 
-	if len(valuesFiles) > 0 {
-		if missingErrors := checkValuesFilesExistence(valuesFiles); len(missingErrors) > 0 {
-			return false, missingErrors, nil, nil
-		}
+	deps, err := readDependencies(chartPath)
+	if err != nil {
+		return false, []string{fmt.Sprintf("Error reading Chart.yaml: %v", err)}, nil, nil
+	}
+	dir, cleanup, err := prepareChart(chartPath, deps)
+	defer cleanup()
+	if err != nil {
+		return false, []string{err.Error()}, nil, nil
 	}
 
-	if valuesFiles == nil {
-		valuesFiles = []string{}
+	var allErrors []string
+	for _, lintError := range lintChart(dir, valuesFiles, setValues) {
+		allErrors = append(allErrors, strings.ReplaceAll(lintError, dir, chartPath))
 	}
-
-	lintErrors := lintChart(chartPath, valuesFiles, setValues)
-
-	valueReferences, templateErrors := parseTemplates(chartPath)
-	lintErrors = append(lintErrors, templateErrors...)
 
 	values, loadErrors := loadAndMergeValues(chartPath, valuesFiles)
-	lintErrors = append(lintErrors, loadErrors...)
+	allErrors = append(allErrors, loadErrors...)
+	mergeSetValues(values, setValues)
 
-	if values == nil {
-		values = make(map[string]interface{})
-	}
+	undefinedValues, templateErrors := findUndefinedValues(chartPath, values, subchartNames(chartPath, deps))
+	allErrors = append(allErrors, templateErrors...)
+	allErrors = append(allErrors, undefinedValues...)
 
-	if len(setValues) > 0 {
-		mergeSetValues(values, setValues)
-	}
-
-	undefinedValues := CheckValueReferences(valueReferences, values)
-	allErrors := append(lintErrors, undefinedValues...)
-	success = len(allErrors) == 0
-
-	defer cleanupDependencies(chartPath)
-
-	return success, allErrors, values, undefinedValues
+	return len(allErrors) == 0, allErrors, values, undefinedValues
 }
 
-// TemplateHelmChart renders a Helm chart using `helm template` and writes
-// the output to stdout or the specified outputFile.
-func TemplateHelmChart(chartPath string, valuesFiles []string, setValues []string, outputFile string) error {
+// TemplateHelmChart renders a Helm chart using `helm template` and returns the output.
+func TemplateHelmChart(chartPath string, valuesFiles []string, setValues []string) ([]byte, error) {
 	if chartPath == "" {
-		return fmt.Errorf("chart path is empty")
+		return nil, fmt.Errorf("chart path is empty")
 	}
 
 	chartPath = filepath.Clean(chartPath)
@@ -193,22 +124,27 @@ func TemplateHelmChart(chartPath string, valuesFiles []string, setValues []strin
 	if releaseName == "." {
 		currentDir, err := os.Getwd()
 		if err != nil {
-			return fmt.Errorf("error getting current directory: %v", err)
+			return nil, fmt.Errorf("error getting current directory: %v", err)
 		}
 		_, releaseName = filepath.Split(currentDir)
 	}
 
 	releaseName = strings.TrimSpace(releaseName)
 	if !isValidReleaseName(releaseName) {
-		return fmt.Errorf("invalid release name: %s", releaseName)
+		return nil, fmt.Errorf("invalid release name: %s", releaseName)
 	}
 
-	success, errors := handleDependencies(chartPath)
-	if !success {
-		return fmt.Errorf("error building dependencies: %s", errors)
+	deps, err := readDependencies(chartPath)
+	if err != nil {
+		return nil, fmt.Errorf("error reading Chart.yaml: %v", err)
+	}
+	dir, cleanup, err := prepareChart(chartPath, deps)
+	defer cleanup()
+	if err != nil {
+		return nil, err
 	}
 
-	templateCmd := exec.Command("helm", "template", releaseName, chartPath)
+	templateCmd := exec.Command("helm", "template", releaseName, dir)
 	for _, vf := range valuesFiles {
 		templateCmd.Args = append(templateCmd.Args, "--values", vf)
 	}
@@ -221,72 +157,16 @@ func TemplateHelmChart(chartPath string, valuesFiles []string, setValues []strin
 	templateCmd.Stderr = &templateStderr
 
 	if err := templateCmd.Run(); err != nil {
-		return fmt.Errorf("error running helm template: %v\nstderr: %s", err, templateStderr.String())
+		return nil, fmt.Errorf("error running helm template: %v\nstderr: %s", err, templateStderr.String())
 	}
 
-	if outputFile == "" {
-		fmt.Println(templateStdout.String())
-	} else {
-		file, err := os.OpenFile(outputFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-		if err != nil {
-			return fmt.Errorf("error opening output file %s: %v", outputFile, err)
-		}
-		defer file.Close()
-
-		if _, err := file.Write(templateStdout.Bytes()); err != nil {
-			return fmt.Errorf("error writing to output file %s: %v", outputFile, err)
-		}
-		if _, err := file.Write([]byte("\n")); err != nil {
-			return fmt.Errorf("error writing separator to output file %s: %v", outputFile, err)
-		}
-	}
-
-	defer cleanupDependencies(chartPath)
-	return nil
+	return templateStdout.Bytes(), nil
 }
 
 // isValidReleaseName returns true if name matches Helm's release name regex.
 func isValidReleaseName(name string) bool {
 	const releaseNamePattern = `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	return regexp.MustCompile(releaseNamePattern).MatchString(name)
-}
-
-// handleDependencies checks for and runs `helm dependency update` if the chart
-// has declared dependencies. Returns success and any error messages.
-func handleDependencies(chartPath string) (bool, []string) {
-	chartYamlPath := filepath.Join(chartPath, "Chart.yaml")
-	hasDependencies, err := checkForDependencies(chartYamlPath)
-	if err != nil {
-		return false, []string{fmt.Sprintf("Error reading Chart.yaml: %v", err)}
-	}
-
-	if !hasDependencies {
-		return true, nil
-	}
-
-	cacheDir, err := os.MkdirTemp("", "chartscan")
-	if err != nil {
-		return false, []string{fmt.Sprintf("Error creating temp cache dir: %v", err)}
-	}
-	defer os.RemoveAll(cacheDir)
-
-	dependencyCmd := exec.Command("helm", "dependency", "update", "--repository-cache", cacheDir, chartPath)
-	if err := dependencyCmd.Run(); err != nil {
-		return false, []string{fmt.Sprintf("Error updating dependencies: %v", err)}
-	}
-
-	return true, nil
-}
-
-// cleanupDependencies removes the `charts/` directory and `Chart.lock` produced
-// by a previous `helm dependency update` call.
-func cleanupDependencies(chartPath string) {
-	chartsDir := filepath.Join(chartPath, "charts")
-	chartLockFile := filepath.Join(chartPath, "Chart.lock")
-	defer func() {
-		os.RemoveAll(chartsDir)
-		os.Remove(chartLockFile)
-	}()
 }
 
 // checkValuesFilesExistence returns error messages for any values file that
@@ -316,53 +196,14 @@ func lintChart(chartPath string, valuesFiles []string, setValues []string) []str
 	lintCmd.Stderr = &lintStderr
 
 	if err := lintCmd.Run(); err != nil {
-		return parseErrorLogs(lintStdout.String() + lintStderr.String())
+		output := lintStdout.String() + lintStderr.String()
+		if errors := parseErrorLogs(output); len(errors) > 0 {
+			return errors
+		}
+		return []string{strings.TrimSpace(fmt.Sprintf("Error running helm lint: %v\n%s", err, output))}
 	}
 
 	return nil
-}
-
-// parseTemplates walks the chart's templates/ directory, parses YAML files,
-// and returns all extracted value references together with any error messages.
-func parseTemplates(chartPath string) ([]models.ValueReference, []string) {
-	var valueReferences []models.ValueReference
-	var errors []string
-
-	templatesDir := filepath.Join(chartPath, "templates")
-	info, err := os.Stat(templatesDir)
-	if os.IsNotExist(err) {
-		return valueReferences, errors
-	}
-	if err != nil {
-		errors = append(errors, fmt.Sprintf("Error accessing templates directory: %v", err))
-		return valueReferences, errors
-	}
-	if !info.IsDir() {
-		errors = append(errors, fmt.Sprintf("Expected templates to be a directory but found a file: %s", templatesDir))
-		return valueReferences, errors
-	}
-
-	err = filepath.Walk(templatesDir, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			errors = append(errors, fmt.Sprintf("Error accessing file %s: %v", path, walkErr))
-			return nil
-		}
-		if !info.IsDir() && strings.HasSuffix(info.Name(), ".yaml") {
-			refs, err := TemplateParser(path)
-			if err != nil {
-				errors = append(errors, fmt.Sprintf("Error parsing template file %s: %v", path, err))
-			} else {
-				valueReferences = append(valueReferences, refs...)
-			}
-		}
-		return nil
-	})
-
-	if err != nil {
-		errors = append(errors, fmt.Sprintf("Error walking templates directory: %v", err))
-	}
-
-	return valueReferences, errors
 }
 
 // loadAndMergeValues loads the chart's values.yaml and any additional values
@@ -397,28 +238,6 @@ func loadAndMergeValues(chartPath string, valuesFiles []string) (map[string]inte
 	return values, errors
 }
 
-// checkForDependencies reads Chart.yaml and returns true if the chart has a
-// non-empty dependencies list.
-func checkForDependencies(chartYamlPath string) (bool, error) {
-	data, err := os.ReadFile(chartYamlPath)
-	if err != nil {
-		return false, err
-	}
-
-	var chartData map[string]interface{}
-	if err = yaml.Unmarshal(data, &chartData); err != nil {
-		return false, err
-	}
-
-	dependencies, ok := chartData["dependencies"]
-	if !ok {
-		return false, nil
-	}
-
-	depsList, ok := dependencies.([]interface{})
-	return ok && len(depsList) > 0, nil
-}
-
 // parseErrorLogs scans Helm command output and returns lines containing "[ERROR]".
 func parseErrorLogs(output string) []string {
 	var errorMessages []string
@@ -438,25 +257,14 @@ func colorSymbol(s string, success bool) string {
 	return color.RedString(s)
 }
 
-// colorize returns s wrapped with ANSI escape codes for the given color name.
-// Supported colors: "green", "red". Unknown colors return s unchanged.
-func colorize(s string, c string) string {
-	switch c {
-	case "green":
-		return "\033[32m" + s + "\033[0m"
-	case "red":
-		return "\033[31m" + s + "\033[0m"
-	default:
-		return s
-	}
-}
-
 // PrintResultsPretty prints the scan results as a formatted table, followed
 // by a summary line with counts and elapsed time.
 func PrintResultsPretty(results []models.Result, duration time.Duration) {
 	table := tablewriter.NewTable(os.Stdout,
 		tablewriter.WithHeader([]string{"Chart Name", "Success", "Details"}),
 		tablewriter.WithRowAlignment(tw.AlignLeft),
+		tablewriter.WithRowAutoWrap(tw.WrapNormal),
+		tablewriter.WithRowMaxWidth(maxColumnWidth),
 	)
 
 	var validCharts, invalidCharts int
@@ -488,90 +296,13 @@ func PrintResultsPretty(results []models.Result, duration time.Duration) {
 	fmt.Printf("\nSummary: %d valid charts, %d invalid charts scanned in %v\n", validCharts, invalidCharts, duration)
 }
 
-// sanitizeErrors replaces problematic characters in error messages and wraps
-// long lines to a maximum of 120 characters.
+// sanitizeErrors replaces characters in error messages that break the table.
 func sanitizeErrors(errors []string) []string {
 	var sanitized []string
 	for _, err := range errors {
-		// Fix: apply both replacements on sanitizedErr, not back on err
-		sanitizedErr := strings.ReplaceAll(err, "|", "¦")
-		sanitizedErr = strings.ReplaceAll(sanitizedErr, "\\n", "\n")
-		var newLines []string
-		for _, line := range strings.Split(sanitizedErr, "\n") {
-			wrapped, _ := wrapString(line, 120)
-			newLines = append(newLines, strings.Join(wrapped, "\n  "))
-		}
-		sanitized = append(sanitized, strings.Join(newLines, "\n"))
+		sanitized = append(sanitized, strings.NewReplacer("|", "¦", "\\n", "\n").Replace(err))
 	}
 	return sanitized
-}
-
-// wrapString wraps s into a paragraph of lines of at most lim rune-widths,
-// with minimal raggedness. Returns the lines and the effective line limit used.
-func wrapString(s string, lim int) ([]string, int) {
-	words := strings.Split(strings.ReplaceAll(s, nl, sp), sp)
-	var lines []string
-	max := 0
-	for _, v := range words {
-		if w := runewidth.StringWidth(v); w > max {
-			max = w
-		}
-	}
-	if max > lim {
-		lim = max
-	}
-	for _, line := range wrapWords(words, 1, lim, defaultPenalty) {
-		lines = append(lines, strings.Join(line, sp))
-	}
-	return lines, lim
-}
-
-// wrapWords splits words into lines with minimal raggedness using a
-// dynamic-programming approach. spc is the space between words, lim is the
-// target line width in runes, and pen is the extra penalty for over-long lines.
-func wrapWords(words []string, spc, lim, pen int) [][]string {
-	n := len(words)
-
-	length := make([][]int, n)
-	for i := 0; i < n; i++ {
-		length[i] = make([]int, n)
-		length[i][i] = runewidth.StringWidth(words[i])
-		for j := i + 1; j < n; j++ {
-			length[i][j] = length[i][j-1] + spc + runewidth.StringWidth(words[j])
-		}
-	}
-
-	nbrk := make([]int, n)
-	cost := make([]int, n)
-	for i := range cost {
-		cost[i] = math.MaxInt32
-	}
-
-	for i := n - 1; i >= 0; i-- {
-		if length[i][n-1] <= lim {
-			cost[i] = 0
-			nbrk[i] = n
-		} else {
-			for j := i + 1; j < n; j++ {
-				d := lim - length[i][j-1]
-				c := d*d + cost[j]
-				if length[i][j-1] > lim {
-					c += pen
-				}
-				if c < cost[i] {
-					cost[i] = c
-					nbrk[i] = j
-				}
-			}
-		}
-	}
-
-	var lines [][]string
-	for i := 0; i < n; {
-		lines = append(lines, words[i:nbrk[i]])
-		i = nbrk[i]
-	}
-	return lines
 }
 
 // getChartName reads Chart.yaml from the given chart directory and returns
@@ -596,38 +327,128 @@ func getChartName(chartPath string) (string, error) {
 	return name, nil
 }
 
-// mergeSetValues parses "key=value" strings and sets the resulting values in
-// the values map, creating nested maps for dot-separated key paths.
-// Boolean and integer values are parsed automatically.
+// maxListIndex is the highest list index Helm accepts in --set.
+const maxListIndex = 65536
+
+// mergeSetValues applies --set arguments to the values map like Helm: all
+// arguments build one map, which then overrides the values. Lists are replaced
+// as a whole and null removes a key. Helm itself reports invalid arguments.
 func mergeSetValues(values map[string]interface{}, setValues []string) {
-	for _, sv := range setValues {
-		parts := strings.SplitN(sv, "=", 2)
-		if len(parts) != 2 {
-			continue
-		}
-
-		keyPath, valueStr := parts[0], parts[1]
-
-		var value interface{} = valueStr
-		if b, err := strconv.ParseBool(valueStr); err == nil {
-			value = b
-		} else if i, err := strconv.Atoi(valueStr); err == nil {
-			value = i
-		} else if f, err := strconv.ParseFloat(valueStr, 64); err == nil {
-			value = f
-		}
-
-		keys := strings.Split(keyPath, ".")
-		currentMap := values
-		for i, key := range keys {
-			if i == len(keys)-1 {
-				currentMap[key] = value
-				break
+	overrides := map[string]interface{}{}
+	for _, arg := range setValues {
+		for _, pair := range splitUnescaped(arg, ',') {
+			keyPath := splitUnescaped(pair, '=')[0]
+			if keyPath == pair {
+				continue
 			}
-			if _, ok := currentMap[key].(map[string]interface{}); !ok {
-				currentMap[key] = make(map[string]interface{})
+			if path, ok := parseSetPath(keyPath); ok {
+				setPath(overrides, path, parseSetValue(pair[len(keyPath)+1:]))
 			}
-			currentMap = currentMap[key].(map[string]interface{})
 		}
 	}
+	mergeMaps(values, overrides)
+	removeNulls(values, overrides)
+}
+
+// parseSetPath splits `a.b[0]` into map keys (string) and list indexes (int).
+func parseSetPath(keyPath string) ([]interface{}, bool) {
+	var path []interface{}
+	for _, key := range splitUnescaped(keyPath, '.') {
+		parts := splitUnescaped(key, '[')
+		path = append(path, unescape(parts[0]))
+		for _, part := range parts[1:] {
+			index, err := strconv.Atoi(strings.TrimSuffix(part, "]"))
+			if err != nil || index < 0 || index > maxListIndex {
+				return nil, false
+			}
+			path = append(path, index)
+		}
+	}
+	return path, true
+}
+
+// setPath sets value at path inside current and returns the updated current.
+func setPath(current interface{}, path []interface{}, value interface{}) interface{} {
+	if len(path) == 0 {
+		return value
+	}
+	if index, ok := path[0].(int); ok {
+		list, _ := current.([]interface{})
+		for len(list) <= index {
+			list = append(list, nil)
+		}
+		list[index] = setPath(list[index], path[1:], value)
+		return list
+	}
+	m, ok := current.(map[string]interface{})
+	if !ok {
+		m = map[string]interface{}{}
+	}
+	key := path[0].(string)
+	m[key] = setPath(m[key], path[1:], value)
+	return m
+}
+
+// removeNulls deletes the keys from values that overrides sets to null.
+func removeNulls(values, overrides map[string]interface{}) {
+	for key, override := range overrides {
+		if override == nil {
+			delete(values, key)
+		} else if nested, ok := override.(map[string]interface{}); ok {
+			removeNulls(values[key].(map[string]interface{}), nested)
+		}
+	}
+}
+
+func parseSetValue(s string) interface{} {
+	if strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") {
+		var list []interface{}
+		for _, item := range splitUnescaped(s[1:len(s)-1], ',') {
+			list = append(list, parseSetValue(item))
+		}
+		return list
+	}
+	if s == "null" {
+		return nil
+	}
+	if s == "true" || s == "false" {
+		return s == "true"
+	}
+	// Helm keeps decimals and numbers with a leading zero as text.
+	if i, err := strconv.Atoi(s); err == nil && (s == "0" || s[0] != '0') {
+		return i
+	}
+	return unescape(s)
+}
+
+// unescape removes the backslashes that escape characters.
+func unescape(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// splitUnescaped splits s at sep, except in a `={a,b}` list or after a backslash.
+func splitUnescaped(s string, sep byte) []string {
+	var parts []string
+	start, inList := 0, false
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '\\':
+			i++
+		case s[i] == '{' && i > 0 && s[i-1] == '=':
+			inList = true
+		case s[i] == '}':
+			inList = false
+		case s[i] == sep && !inList:
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, s[start:])
 }

@@ -5,7 +5,8 @@ ChartScan can be driven entirely from the command line, but for repeatable runs 
 ## Schema
 
 ```yaml
-# Directory that contains your charts. Relative to the config file.
+# Directory that contains your charts. Used by `scan` when no path is given.
+# Relative to the config file.
 chartPath: ./charts
 
 # Default output format for `scan`. One of: pretty, json, yaml, junit.
@@ -34,7 +35,7 @@ All keys are optional. An empty file is valid; ChartScan will simply rely on CLI
 
 ## Path resolution
 
-Every path in `chartscan.yaml` — `chartPath` and every entry in `valuesFiles` — is resolved relative to the directory that holds the config file, not the current working directory. This means you can run ChartScan from any subdirectory of your repo without rewriting paths.
+Every path in `chartscan.yaml` — `chartPath` and every entry in `valuesFiles` — is resolved relative to the directory that holds the config file, not the current working directory. Absolute paths are used as they are. Paths passed with `-f` are relative to the current working directory. This means you can run ChartScan from any subdirectory of your repo without rewriting paths.
 
 ## Environments
 
@@ -66,7 +67,7 @@ Sample output:
 
 ## Automatic discovery in Git repositories
 
-If you do not pass `-c`, ChartScan checks whether the current directory is inside a Git repository. If it is, ChartScan looks for `chartscan.yaml` at the repository root (the output of `git rev-parse --show-toplevel`). When the file is present, ChartScan prints:
+If you do not pass `-c`, ChartScan checks whether the current directory is inside a Git repository. If it is, ChartScan looks for `chartscan.yaml` at the repository root (the closest parent directory that contains `.git`). When the file is present, ChartScan prints to stderr:
 
 ```text
 Using config file from project root: /path/to/repo/chartscan.yaml
@@ -82,7 +83,7 @@ The order of precedence, lowest to highest:
 
 1. `chartscan.yaml` defaults.
 2. Environment override (`-e`) — replaces `valuesFiles`.
-3. CLI flags — `-f, --values` replaces `valuesFiles`; `-o, --output-format` replaces `format`.
+3. CLI flags — `-f, --values` replaces `valuesFiles`; `-o, --output-format` replaces `format`; a chart path argument replaces `chartPath`.
 4. `--set` overrides — applied last when rendering, the same way `helm template --set` works.
 
 In other words: the further to the right you go on the command line, the more it wins.
